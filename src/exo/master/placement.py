@@ -212,10 +212,7 @@ def place_instance(
         for cycle in smallest_cycles
         if _compatible_backends(
             command.sharding,
-            {
-                _active_mlx_backend(node_backends.get(node_id, []))
-                for node_id in cycle
-            },
+            {_active_mlx_backend(node_backends.get(node_id, [])) for node_id in cycle},
             required_backends,
         )
     ]

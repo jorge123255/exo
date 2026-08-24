@@ -63,6 +63,7 @@ from mlx_lm.models.step3p5 import Step3p5Model as Step35InnerModel
 
 from exo.shared.types.worker.runner_response import ModelLoadingResponse
 from exo.shared.types.worker.shards import PipelineShardMetadata
+from exo.worker.engines.mlx.cache import compatible_make_mask
 from exo.worker.runner.bootstrap import logger
 
 if TYPE_CHECKING:
@@ -89,7 +90,9 @@ def send(x: mx.array, dst: int, group: mx.distributed.Group) -> mx.array:
 
 def recv_like(x: mx.array, src: int, group: mx.distributed.Group) -> mx.array:
     received = _link(
-        mx.distributed.recv(x.shape, x.dtype, src, group=group, stream=mx.Device(mx.cpu))
+        mx.distributed.recv(
+            x.shape, x.dtype, src, group=group, stream=mx.Device(mx.cpu)
+        )
     )
     # Complete the CPU ring receive before Metal builds downstream compute around it.
     mx.eval(received)
@@ -278,7 +281,7 @@ def _patch_hybrid_cache(
         cache = original()
         for entry in cache:
             if isinstance(entry, ArraysCache):
-                entry.make_mask = _compatible_make_mask(entry.make_mask)  # type: ignore
+                entry.make_mask = compatible_make_mask(entry.make_mask)  # type: ignore
         if not has_linear:
             orig_ssm_make_mask = cache[ssm_idx].make_mask
 
@@ -291,12 +294,6 @@ def _patch_hybrid_cache(
         return cache
 
     model.make_cache = patched
-
-
-def _compatible_make_mask(make_mask: Callable[..., object]) -> Callable[..., object]:
-    if {"return_array", "window_size"} <= signature(make_mask).parameters.keys():
-        return make_mask
-    return lambda n, **_kwargs: make_mask(n)
 
 
 def pipeline_auto_parallel(
@@ -1572,16 +1569,22 @@ def demo() -> None:
     cache = RotatingKVCache(max_size=2)
     for i in range(3):
         token = mx.array([[[[i]]]])
-        cache.update_and_fetch(token, token)
+        cache.update_and_fetch(token, token)  # pyright: ignore[reportUnknownMemberType]
     copy = copy_rotating_kv_cache(cache)
     assert copy is not None
     token = mx.array([[[[3]]]])
-    cache.update_and_fetch(token, token)
-    copy.update_and_fetch(token, token)
+    cache.update_and_fetch(token, token)  # pyright: ignore[reportUnknownMemberType]
+    copy.update_and_fetch(token, token)  # pyright: ignore[reportUnknownMemberType]
+    assert cache.keys is not None and copy.keys is not None
     assert copy._idx == cache._idx and mx.array_equal(copy.keys, cache.keys).item()
-    assert _compatible_make_mask(lambda n: n)(
-        1, return_array=True, window_size=None
-    ) == 1
+
+    def legacy_make_mask(n: int) -> int:
+        return n
+
+    assert (
+        compatible_make_mask(legacy_make_mask)(1, return_array=True, window_size=None)
+        == 1
+    )
 
 
 if __name__ == "__main__":

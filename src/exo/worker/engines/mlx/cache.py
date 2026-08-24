@@ -1,7 +1,9 @@
 import gc
 import os
+from collections.abc import Callable
 from copy import deepcopy
-from typing import TYPE_CHECKING
+from inspect import Parameter, signature
+from typing import TYPE_CHECKING, cast
 
 import mlx.core as mx
 import numpy as np
@@ -69,6 +71,23 @@ def _detached_copy(a: mx.array) -> mx.array:
     return mx.array(np.array(a))
 
 
+def compatible_make_mask(make_mask: Callable[..., object]) -> Callable[..., object]:
+    parameters = signature(make_mask).parameters
+    accepts_kwargs = any(
+        parameter.kind is Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+    def compatible(n: int, **kwargs: object) -> object:
+        supported = (
+            kwargs
+            if accepts_kwargs
+            else {key: value for key, value in kwargs.items() if key in parameters}
+        )
+        return make_mask(n, **supported)
+
+    return compatible
+
+
 def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache | None:
     """
     Deepcopy copies the metadata associated with an mx array.
@@ -113,10 +132,13 @@ def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
         entries.append(_detached_copy(entry))
     copy = ArraysCache(len(entries))
     copy.cache = entries  # type: ignore[reportUnknownMemberType]
-    copy.left_padding = (
-        None if ac.left_padding is None else _detached_copy(ac.left_padding)
+    left_padding = cast(mx.array | None, getattr(ac, "left_padding", None))
+    lengths = cast(mx.array | None, getattr(ac, "lengths", None))
+    vars(copy)["left_padding"] = (
+        None if left_padding is None else _detached_copy(left_padding)
     )
-    copy.lengths = None if ac.lengths is None else _detached_copy(ac.lengths)
+    vars(copy)["lengths"] = None if lengths is None else _detached_copy(lengths)
+    copy.make_mask = compatible_make_mask(copy.make_mask)  # type: ignore
     return copy
 
 
@@ -124,14 +146,39 @@ def _copy_cache_list(cl: CacheList) -> CacheList:
     inners: list[object] = list(cl)  # type: ignore[reportUnknownArgumentType]
     copied: list[object] = []
     for inner in inners:
-        if isinstance(inner, RotatingKVCache):
-            snap = copy_rotating_kv_cache(inner)
-            copied.append(snap if snap is not None else deepcopy(inner))
-        elif isinstance(inner, ArraysCache):
-            copied.append(_copy_arrays_cache(inner))
-        else:
-            copied.append(deepcopy(inner))
+        if not isinstance(
+            inner,
+            (
+                KVCache,
+                RotatingKVCache,
+                QuantizedKVCache,
+                ArraysCache,
+                CacheList,
+                DeepseekV4Cache,
+            ),
+        ):
+            raise TypeError(f"Unsupported nested cache type: {type(inner).__name__}")
+        copied.append(copy_cache_entry(inner))
     return CacheList(*copied)
+
+
+def copy_quantized_kv_cache(cache: QuantizedKVCache) -> QuantizedKVCache:
+    attributes = vars(cache)
+    group_size = cast(int, attributes["group_size"])
+    bits = cast(int, attributes["bits"])
+    keys = cast(tuple[mx.array, ...] | None, attributes["keys"])
+    values = cast(tuple[mx.array, ...] | None, attributes["values"])
+    snap = QuantizedKVCache(group_size=group_size, bits=bits)
+    snap.offset = cache.offset
+    if keys is None:
+        return snap
+    assert values is not None
+    copied_keys = tuple(_detached_copy(entry) for entry in keys)
+    copied_values = tuple(_detached_copy(entry) for entry in values)
+    mx.eval(*copied_keys, *copied_values)
+    vars(snap)["keys"] = copied_keys
+    vars(snap)["values"] = copied_values
+    return snap
 
 
 def _detached_copy_or_none(a: mx.array | None) -> mx.array | None:
@@ -217,7 +264,7 @@ def copy_cache_entry(
             snap = copy_rotating_kv_cache(entry)
             return snap if snap is not None else deepcopy(entry)
         case QuantizedKVCache():
-            return deepcopy(entry)
+            return copy_quantized_kv_cache(entry)
         case ArraysCache():
             return _copy_arrays_cache(entry)
         case CacheList():
