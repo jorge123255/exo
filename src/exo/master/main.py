@@ -1,3 +1,4 @@
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 
 import anyio
@@ -57,6 +58,7 @@ from exo.shared.types.events import (
     TracesCollected,
     TracesMerged,
 )
+from exo.shared.types.backends import Backend
 from exo.shared.types.instance_link import InstanceLink
 from exo.shared.types.state import State
 from exo.shared.types.tasks import (
@@ -77,6 +79,20 @@ from exo.utils.channels import Receiver, Sender
 from exo.utils.disk_event_log import DiskEventLog
 from exo.utils.event_buffer import MultiSourceBuffer
 from exo.utils.task_group import TaskGroup
+
+
+def instance_backend_priority(
+    node_ids: Iterable[NodeId], node_backends: Mapping[NodeId, list[Backend]]
+) -> int:
+    backend_sets: list[set[Backend]] = [
+        set(node_backends.get(node_id, [])) for node_id in node_ids
+    ]
+    common: set[Backend] = (
+        backend_sets[0].intersection(*backend_sets[1:]) if backend_sets else set()
+    )
+    # ponytail: accelerator preference only breaks equal-load ties.
+    priority = {Backend.MlxCuda: 0, Backend.MlxMetal: 1, Backend.MlxCpu: 2}
+    return min((priority.get(backend, 3) for backend in common), default=3)
 
 
 def _prefill_endpoint_for(state: State, decode_instance_id: InstanceId) -> str | None:
@@ -215,9 +231,15 @@ class Master:
 
                             available_instance_ids = sorted(
                                 instance_task_counts.keys(),
-                                key=lambda instance_id: instance_task_counts[
-                                    instance_id
-                                ],
+                                key=lambda instance_id: (
+                                    instance_task_counts[instance_id],
+                                    instance_backend_priority(
+                                        self.state.instances[
+                                            instance_id
+                                        ].shard_assignments.node_to_runner,
+                                        self.state.node_backends,
+                                    ),
+                                ),
                             )
 
                             decode_instance_id = available_instance_ids[0]

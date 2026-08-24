@@ -4,7 +4,7 @@ import hashlib
 import json
 import random
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -200,6 +200,12 @@ from exo.shared.types.text_generation import (
 )
 from exo.shared.types.worker.downloads import DownloadCompleted
 from exo.shared.types.worker.instances import Instance, InstanceId, InstanceMeta
+from exo.shared.types.worker.runners import (
+    RunnerId,
+    RunnerReady,
+    RunnerRunning,
+    RunnerStatus,
+)
 from exo.shared.types.worker.shards import Sharding
 from exo.utils.banner import print_startup_banner
 from exo.utils.channels import Receiver, Sender, channel
@@ -233,6 +239,16 @@ def _require_disaggregation_enabled() -> None:
                 "Set ENABLE_DISAGGREGATION=true to enable."
             ),
         )
+
+
+def _instance_is_ready(
+    instance: Instance, runners: Mapping[RunnerId, RunnerStatus]
+) -> bool:
+    assigned = instance.shard_assignments.runner_to_shard
+    return bool(assigned) and all(
+        isinstance(runners.get(runner_id), (RunnerReady, RunnerRunning))
+        for runner_id in assigned
+    )
 
 
 class API:
@@ -650,7 +666,10 @@ class API:
 
             while True:
                 for instance in self.state.instances.values():
-                    if instance.shard_assignments.model_id == model_id:
+                    if (
+                        instance.shard_assignments.model_id == model_id
+                        and _instance_is_ready(instance, self.state.runners)
+                    ):
                         payload = AwaitInstanceReadyMessage(instance=instance)
                         yield f"data: {payload.model_dump_json()}\n\n"
                         return

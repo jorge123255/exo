@@ -6,6 +6,8 @@ import re
 from collections import deque
 from typing import final
 
+from pydantic import Field
+
 from exo.utils.pydantic_ext import TaggedModel
 
 _EVIDENCE_LINES = 4
@@ -28,7 +30,7 @@ _RING_TRANSPORT_ABORT_RE = re.compile(
 
 class BaseRunnerDiagnostic(TaggedModel):
     message: str
-    evidence: tuple[str, ...] = ()
+    evidence: tuple[str, ...] = Field(default=(), strict=False)
 
 
 class RunnerMetalGpuTimeout(BaseRunnerDiagnostic):
@@ -142,3 +144,12 @@ def _parse_ring_socket_error(
             f"{error_name} ({error_description})"
         ),
     )
+
+
+def demo() -> None:
+    diagnostic = RunnerMetalGpuTimeout(message="timeout", evidence=("line",))
+    assert RunnerMetalGpuTimeout.model_validate_json(diagnostic.model_dump_json()) == diagnostic
+
+
+if __name__ == "__main__":
+    demo()

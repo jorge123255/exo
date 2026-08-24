@@ -384,6 +384,7 @@ class Worker:
         )
         self.runners[task.bound_instance.bound_runner_id] = runner
         self._tg.start_soon(runner.run)
+        await runner.wait_initialized()
         return runner
 
     async def _poll_connection_updates(self):

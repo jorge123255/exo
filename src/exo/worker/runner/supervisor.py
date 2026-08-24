@@ -198,6 +198,7 @@ class RunnerSupervisor:
     _cancel_watch_runner: anyio.CancelScope = field(
         default_factory=anyio.CancelScope, init=False
     )
+    _initialized: anyio.Event = field(default_factory=anyio.Event, init=False)
 
     @classmethod
     async def create(
@@ -272,6 +273,10 @@ class RunnerSupervisor:
                     f"Runner process successfully terminated: {self.runner_process.exitcode}"
                 )
 
+    async def wait_initialized(self) -> None:
+        with anyio.fail_after(self.initialize_timeout):
+            await self._initialized.wait()
+
     def shutdown(self):
         self._tg.cancel_tasks()
 
@@ -326,6 +331,8 @@ class RunnerSupervisor:
                         break
                     if isinstance(event, RunnerStatusUpdated):
                         self.status = event.runner_status
+                        if isinstance(self.status, RunnerIdle):
+                            self._initialized.set()
                     if isinstance(event, TaskAcknowledged):
                         self.pending.pop(event.task_id).set()
                         continue
@@ -433,6 +440,7 @@ class RunnerSupervisor:
                         runner_status=self.status,
                     )
                 )
+            self._initialized.set()
         except (ClosedResourceError, BrokenResourceError):
             logger.warning(
                 "Event sender already closed, unable to report runner failure"

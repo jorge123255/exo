@@ -334,7 +334,7 @@ def main_inner(args: "Args"):
     target = min(max(soft, 65535), hard)
     resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
 
-    mp.set_start_method("spawn", force=True)
+    mp.set_start_method(os.getenv("EXO_MP_START_METHOD", "spawn"), force=True)
 
     # TODO: Refactor the current verbosity system
     logger_setup(EXO_LOG, args.verbosity)
