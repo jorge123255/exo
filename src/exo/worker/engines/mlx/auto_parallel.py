@@ -71,12 +71,44 @@ if TYPE_CHECKING:
 
 _pending_prefill_sends: list[tuple[mx.array, int, mx.distributed.Group]] = []
 
+_last_dist_op: mx.array | None = None
+
+
+def _link(out: mx.array) -> mx.array:
+    global _last_dist_op
+    if _last_dist_op is not None:
+        out = mx.depends(out, _last_dist_op)
+    mx.async_eval(out)
+    _last_dist_op = out
+    return out
+
+
+def send(x: mx.array, dst: int, group: mx.distributed.Group) -> mx.array:
+    return _link(mx.distributed.send(x, dst, group=group, stream=mx.Device(mx.cpu)))
+
+
+def recv_like(x: mx.array, src: int, group: mx.distributed.Group) -> mx.array:
+    received = _link(
+        mx.distributed.recv(x.shape, x.dtype, src, group=group, stream=mx.Device(mx.cpu))
+    )
+    # Complete the CPU ring receive before Metal builds downstream compute around it.
+    mx.eval(received)
+    return received
+
+
+def all_gather(x: mx.array, group: mx.distributed.Group) -> mx.array:
+    return _link(mx.distributed.all_gather(x, group=group, stream=mx.Device(mx.cpu)))
+
 
 def flush_prefill_sends() -> None:
     for output, dst, group in _pending_prefill_sends:
-        sent = mx.distributed.send(output, dst, group=group)
-        mx.async_eval(sent)
+        send(output, dst, group)
     _pending_prefill_sends.clear()
+
+
+def reset_chain_head() -> None:
+    global _last_dist_op
+    _last_dist_op = None
 
 
 def clear_prefill_sends() -> None:
@@ -131,11 +163,7 @@ class PipelineFirstLayer(CustomMlxLayer):
 
     def __call__(self, x: mx.array, *args: object, **kwargs: object) -> mx.array:
         if self.r != 0:
-            # We want to avoid GPU timeout errors by evalling the distributed operation
-            # so that it stays on CPU, which does not have a timeout.
-            mx.eval(x)
-            x = mx.distributed.recv_like(x, (self.r - 1), group=self.group)
-            mx.eval(x)
+            x = recv_like(x, (self.r - 1), group=self.group)
         return self.original_layer(x, *args, **kwargs)
 
 
@@ -162,36 +190,31 @@ class PipelineLastLayer(CustomMlxLayer):
 
         output: mx.array = self.original_layer(x, *args, **kwargs)
 
-        # Eval layer output to materialize it before send — this splits the graph
-        # so the send is isolated and the receiving rank's recv can complete.
-        mx.eval(output)
-
         if self.r != self.s - 1:
             if self.queue_sends:
                 _pending_prefill_sends.append(
                     (output, (self.r + 1) % self.s, self.group)
                 )
+                sent_output = output
             else:
-                output = mx.distributed.send(
-                    output, (self.r + 1) % self.s, group=self.group
-                )
-            if cache is not None:
-                # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
-                # doesn't have .keys directly; access via first sub-cache.
-                _cache = cache[0] if hasattr(cache, "caches") else cache  # type: ignore
-                if hasattr(_cache, "keys"):  # pyright: ignore[reportAny]
-                    _cache.keys = mx.depends(_cache.keys, output)  # type: ignore
-            mx.eval(output)
-            if cache is not None and hasattr(_cache, "keys"):  # type: ignore
-                mx.eval(_cache.keys)  # type: ignore
+                sent_output = send(output, (self.r + 1) % self.s, self.group)
+                if cache is not None:
+                    # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
+                    # doesn't have .keys directly; access via first sub-cache.
+                    _cache = cache[0] if hasattr(cache, "caches") else cache  # type: ignore
+                    if hasattr(_cache, "keys"):  # pyright: ignore[reportAny]
+                        _cache.keys = mx.depends(_cache.keys, sent_output)  # type: ignore
+        else:
+            sent_output = output
 
         if not self.is_prefill:
-            output = mx.distributed.all_gather(output, group=self.group)[
+            all_gathered_output = all_gather(sent_output, group=self.group)[
                 -output.shape[0] :
             ]
-            mx.eval(output)
+        else:
+            all_gathered_output = sent_output
 
-        return output
+        return all_gathered_output
 
 
 def set_pipeline_prefill(model: nn.Module, is_prefill: bool) -> None:
@@ -245,8 +268,6 @@ def get_layers(inner_model_instance: nn.Module) -> list[_LayerCallable]:
 
 def _patch_hybrid_cache(
     model: Qwen3_5TextModel | Qwen3NextModel | NemotronHModel,
-    fa_idx: int,
-    has_full_attn: bool,
     ssm_idx: int,
     has_linear: bool,
 ) -> None:
@@ -255,10 +276,9 @@ def _patch_hybrid_cache(
 
     def patched() -> list[ArraysCache | KVCache]:
         cache = original()
-        if not has_full_attn:
-            entry = cache[fa_idx]
-            orig_make_mask = entry.make_mask
-            entry.make_mask = lambda n, **_kw: orig_make_mask(n)  # type: ignore
+        for entry in cache:
+            if isinstance(entry, ArraysCache):
+                entry.make_mask = _compatible_make_mask(entry.make_mask)  # type: ignore
         if not has_linear:
             orig_ssm_make_mask = cache[ssm_idx].make_mask
 
@@ -271,6 +291,12 @@ def _patch_hybrid_cache(
         return cache
 
     model.make_cache = patched
+
+
+def _compatible_make_mask(make_mask: Callable[..., object]) -> Callable[..., object]:
+    if {"return_array", "window_size"} <= signature(make_mask).parameters.keys():
+        return make_mask
+    return lambda n, **_kwargs: make_mask(n)
 
 
 def pipeline_auto_parallel(
@@ -347,14 +373,11 @@ def pipeline_auto_parallel(
         ]
         inner_model_instance.fa_idx = full_attn_layers[0] if full_attn_layers else 0
         inner_model_instance.ssm_idx = linear_layers[0] if linear_layers else 0
-        if not full_attn_layers or not linear_layers:
-            _patch_hybrid_cache(
-                cast(Qwen3_5TextModel | Qwen3NextModel, model),
-                fa_idx=inner_model_instance.fa_idx,
-                has_full_attn=bool(full_attn_layers),
-                ssm_idx=inner_model_instance.ssm_idx,
-                has_linear=bool(linear_layers),
-            )
+        _patch_hybrid_cache(
+            cast(Qwen3_5TextModel | Qwen3NextModel, model),
+            ssm_idx=inner_model_instance.ssm_idx,
+            has_linear=bool(linear_layers),
+        )
 
     if isinstance(inner_model_instance, NemotronHInnerModel):
         # NemotronH uses block_type: "M" (Mamba/SSM), "*" (Attention), "E" (MoE), "-" (MLP)
@@ -373,18 +396,14 @@ def pipeline_auto_parallel(
                 if ssm_idx is None:
                     ssm_idx = cache_idx
                 cache_idx += 1
-        has_attn = fa_idx is not None
         has_mamba = ssm_idx is not None
         inner_model_instance.fa_idx = fa_idx if fa_idx is not None else 0
         inner_model_instance.ssm_idx = ssm_idx if ssm_idx is not None else 0
-        if not has_attn or not has_mamba:
-            _patch_hybrid_cache(
-                cast(NemotronHModel, model),
-                fa_idx=inner_model_instance.fa_idx,
-                has_full_attn=has_attn,
-                ssm_idx=inner_model_instance.ssm_idx,
-                has_linear=has_mamba,
-            )
+        _patch_hybrid_cache(
+            cast(NemotronHModel, model),
+            ssm_idx=inner_model_instance.ssm_idx,
+            has_linear=has_mamba,
+        )
 
     _set_layers(model, layers)
 
@@ -392,64 +411,12 @@ def pipeline_auto_parallel(
         "Expected a list of layers after auto-parallel initialisation"
     )
 
-    return patch_pipeline_model(model, group)
-
-
-def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
-    # Patch __call__ on the model's class
-    cls = model.__class__
-    original_call = cls.__call__  # type :ignore
-    call_signature = signature(original_call)  # type :ignore
-
-    def patched_call(
-        self: T,
-        *args: object,
-        **kwargs: object,
-    ) -> mx.array:
-        logits: mx.array = original_call(self, *args, **kwargs)  # type: ignore
-        cache = call_signature.bind_partial(self, *args, **kwargs).arguments.get(
-            "cache", None
-        )
-
-        # Add dependency to last cache entry to ensure distributed ops are evaluated
-        if cache is not None and len(cache) > 0:  # type: ignore
-            last = cache[-1]  # type: ignore
-            dep_cache = last[0] if hasattr(last, "caches") else last  # type: ignore
-            if hasattr(dep_cache, "keys") and dep_cache.keys is not None:  # type: ignore
-                dep_cache.keys = mx.depends(dep_cache.keys, logits)  # type: ignore
-
-        return logits
-
-    cls.__call__ = patched_call
     return model
 
 
-def patch_tensor_model[T](model: T) -> T:
-    """Patch model's __call__ to ensure distributed ops sync during inference."""
-    cls = model.__class__
-    original_call = cls.__call__
-    call_signature = signature(original_call)
-
-    def patched_call(
-        self: T,
-        *args: object,
-        **kwargs: object,
-    ) -> mx.array:
-        logits: mx.array = original_call(self, *args, **kwargs)  # pyright: ignore[reportAny]
-        cache = call_signature.bind_partial(self, *args, **kwargs).arguments.get(
-            "cache", None
-        )
-
-        # Add dependency to last cache entry to ensure distributed ops are evaluated
-        if cache is not None and len(cache) > 0:  # pyright: ignore[reportAny]
-            last = cache[-1]  # pyright: ignore[reportAny]
-            dep_cache = last[0] if hasattr(last, "caches") else last  # pyright: ignore[reportAny]
-            if hasattr(dep_cache, "keys"):  # type: ignore
-                dep_cache.keys = mx.depends(dep_cache.keys, logits)  # pyright: ignore[reportAny]
-
-        return logits
-
-    cls.__call__ = patched_call
+def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
+    """Compatibility shim; distributed dependencies are linked at each operation."""
+    del group
     return model
 
 
@@ -599,7 +566,7 @@ def tensor_auto_parallel(
         raise ValueError(f"Unsupported model type: {type(model)}")
 
     model = yield from tensor_parallel_sharding_strategy.shard_model(model)
-    return patch_tensor_model(model)
+    return model
 
 
 class TensorParallelShardingStrategy(ABC):
@@ -763,8 +730,10 @@ class ShardedMoE(CustomMlxLayer):
             x = sum_gradients(self.sharding_group)(x)
         y = self.original_layer.__call__(x)
         if self.sharding_group is not None:
-            y = mx.distributed.all_sum(y, group=self.sharding_group)
-        return y
+            z = mx.distributed.all_sum(y, group=self.sharding_group)
+        else:
+            z = y
+        return z
 
 
 class ShardedMoEV4(CustomMlxLayer):
@@ -780,8 +749,10 @@ class ShardedMoEV4(CustomMlxLayer):
             x = sum_gradients(self.sharding_group)(x)
         y = self._v4_inner(x, input_ids)
         if self.sharding_group is not None:
-            y = mx.distributed.all_sum(y, group=self.sharding_group)
-        return y
+            z = mx.distributed.all_sum(y, group=self.sharding_group)
+        else:
+            z = y
+        return z
 
 
 def _shard_quantized_rows(
@@ -1591,3 +1562,27 @@ class Gemma4ShardingStrategy(TensorParallelShardingStrategy):
             mx.clear_cache()
             yield ModelLoadingResponse(layers_loaded=i, total=total)
         return model
+
+
+def demo() -> None:
+    from mlx_lm.models.cache import RotatingKVCache
+
+    from exo.worker.engines.mlx.cache import copy_rotating_kv_cache
+
+    cache = RotatingKVCache(max_size=2)
+    for i in range(3):
+        token = mx.array([[[[i]]]])
+        cache.update_and_fetch(token, token)
+    copy = copy_rotating_kv_cache(cache)
+    assert copy is not None
+    token = mx.array([[[[3]]]])
+    cache.update_and_fetch(token, token)
+    copy.update_and_fetch(token, token)
+    assert copy._idx == cache._idx and mx.array_equal(copy.keys, cache.keys).item()
+    assert _compatible_make_mask(lambda n: n)(
+        1, return_array=True, window_size=None
+    ) == 1
+
+
+if __name__ == "__main__":
+    demo()

@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from copy import deepcopy
 from typing import Sequence
 
@@ -52,6 +52,29 @@ INSTANCE_META_BACKENDS: dict[InstanceMeta, list[Backend]] = {
     InstanceMeta.MlxRing: [Backend.MlxMetal, Backend.MlxCuda, Backend.MlxCpu],
     InstanceMeta.MlxJaccl: [Backend.MlxMetal],
 }
+
+
+def _active_mlx_backend(backends: Sequence[Backend]) -> Backend | None:
+    return next(
+        (
+            backend
+            for backend in (Backend.MlxMetal, Backend.MlxCuda, Backend.MlxCpu)
+            if backend in backends
+        ),
+        None,
+    )
+
+
+def _compatible_backends(
+    sharding: Sharding,
+    active: Set[Backend | None],
+    required: Set[Backend],
+) -> bool:
+    return (
+        active <= required
+        and None not in active
+        and (sharding == Sharding.Pipeline or len(active) == 1)
+    )
 
 
 def add_instance_to_placements(
@@ -187,8 +210,13 @@ def place_instance(
     smallest_cycles = [
         cycle
         for cycle in smallest_cycles
-        if all(
-            set(node_backends.get(node_id, [])) & required_backends for node_id in cycle
+        if _compatible_backends(
+            command.sharding,
+            {
+                _active_mlx_backend(node_backends.get(node_id, []))
+                for node_id in cycle
+            },
+            required_backends,
         )
     ]
     if not smallest_cycles:

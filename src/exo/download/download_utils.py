@@ -4,6 +4,7 @@ import os
 import random
 import shutil
 import ssl
+import tempfile
 import time
 import traceback
 from collections.abc import Awaitable, Mapping
@@ -422,10 +423,17 @@ async def fetch_file_list_with_cache(
             recursive=recursive,
             on_connection_lost=on_connection_lost,
         )
-        async with aiofiles.open(cache_file, "w") as f:
-            await f.write(
-                TypeAdapter(list[FileListEntry]).dump_json(file_list).decode()
-            )
+        payload = TypeAdapter(list[FileListEntry]).dump_json(file_list).decode()
+
+        def write_cache_atomically() -> None:
+            with tempfile.NamedTemporaryFile(
+                "w", dir=cache_file.parent, delete=False
+            ) as f:
+                temp_file = Path(f.name)
+                f.write(payload)
+            os.replace(temp_file, cache_file)
+
+        await asyncio.to_thread(write_cache_atomically)
         return file_list
     except Exception as e:
         logger.opt(exception=e).warning(

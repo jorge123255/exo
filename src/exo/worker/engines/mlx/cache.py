@@ -79,17 +79,27 @@ def copy_rotating_kv_cache(cache: RotatingKVCache) -> RotatingKVCache | None:
     """
     if cache.keys is None or cache.values is None:
         return None
-    n = min(cache.max_size, cache.keys.shape[2])
-    k_slice = _detached_copy(cache.keys[..., -n:, :])
-    v_slice = _detached_copy(cache.values[..., -n:, :])
-    mx.eval(k_slice, v_slice)
+    keys = _detached_copy(cache.keys)
+    values = _detached_copy(cache.values)
+    mx.eval(keys, values)
     snap = RotatingKVCache.__new__(RotatingKVCache)
-    snap.keys = k_slice
-    snap.values = v_slice
+    snap.keys = keys
+    snap.values = values
     snap.offset = cache.offset
-    snap._idx = n
+    snap._idx = cache._idx
     snap.keep = cache.keep
     snap.max_size = cache.max_size
+    return snap
+
+
+def copy_kv_cache(cache: KVCache) -> KVCache:
+    snap = KVCache()
+    snap.offset = cache.offset
+    if cache.keys is not None:
+        assert cache.values is not None
+        snap.keys = _detached_copy(cache.keys)
+        snap.values = _detached_copy(cache.values)
+        mx.eval(snap.keys, snap.values)
     return snap
 
 
@@ -103,6 +113,10 @@ def _copy_arrays_cache(ac: ArraysCache) -> ArraysCache:
         entries.append(_detached_copy(entry))
     copy = ArraysCache(len(entries))
     copy.cache = entries  # type: ignore[reportUnknownMemberType]
+    copy.left_padding = (
+        None if ac.left_padding is None else _detached_copy(ac.left_padding)
+    )
+    copy.lengths = None if ac.lengths is None else _detached_copy(ac.lengths)
     return copy
 
 
@@ -179,6 +193,41 @@ def copy_snapshot_entry(
             return _copy_cache_list(entry)
         case DeepseekV4Cache():
             return _copy_v4_cache(entry)
+
+
+def copy_cache_entry(
+    entry: KVCache
+    | RotatingKVCache
+    | QuantizedKVCache
+    | ArraysCache
+    | CacheList
+    | DeepseekV4Cache,
+) -> (
+    KVCache
+    | RotatingKVCache
+    | QuantizedKVCache
+    | ArraysCache
+    | CacheList
+    | DeepseekV4Cache
+):
+    match entry:
+        case KVCache():
+            return copy_kv_cache(entry)
+        case RotatingKVCache():
+            snap = copy_rotating_kv_cache(entry)
+            return snap if snap is not None else deepcopy(entry)
+        case QuantizedKVCache():
+            return deepcopy(entry)
+        case ArraysCache():
+            return _copy_arrays_cache(entry)
+        case CacheList():
+            return _copy_cache_list(entry)
+        case DeepseekV4Cache():
+            return _copy_v4_cache(entry)
+
+
+def copy_kv_cache_state(cache: KVCacheType) -> KVCacheType:
+    return [copy_cache_entry(entry) for entry in cache]
 
 
 def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
@@ -260,7 +309,7 @@ class KVPrefixCache:
         """Add a new cache entry. Evicts LRU entries if memory is high."""
         self._evict_if_needed()
         self.prompts.append(prompt_tokens)
-        self.caches.append(deepcopy(cache))
+        self.caches.append(copy_kv_cache_state(cache))
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self.prefill_tps.append(prefill_tps)
@@ -287,7 +336,7 @@ class KVPrefixCache:
             merged.extend(snapshots)
 
         self.prompts[index] = prompt_tokens
-        self.caches[index] = deepcopy(cache)
+        self.caches[index] = copy_kv_cache_state(cache)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self.prefill_tps[index] = prefill_tps
@@ -376,7 +425,7 @@ class KVPrefixCache:
         if restore_snap is None and has_ssm:
             return make_kv_cache(model), prompt_tokens, None, False
 
-        prompt_cache = deepcopy(self.caches[best_index])
+        prompt_cache = copy_kv_cache_state(self.caches[best_index])
         tokens_to_trim = cached_length - restore_pos
         if tokens_to_trim > 0:
             trim_cache(prompt_cache, tokens_to_trim, restore_snap)
@@ -464,10 +513,10 @@ class KVPrefixCache:
         all_pressure = mx.distributed.all_gather(
             mx.array([local_pressure], dtype=mx.float32),
             group=self._group,
+            stream=mx.Device(mx.cpu),
         )
         # .item() evals.
-        max_pressure = float(mx.max(all_pressure).item())
-        return max_pressure
+        return float(mx.max(all_pressure).item())
 
 
 def trim_cache(

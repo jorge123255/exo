@@ -1,6 +1,7 @@
 import contextlib
 import functools
 import math
+import os
 import time
 import uuid
 from typing import Callable, Generator, cast, get_args
@@ -36,6 +37,7 @@ from exo.worker.engines.mlx.auto_parallel import (
     PipelineLastLayer,
     clear_prefill_sends,
     flush_prefill_sends,
+    reset_chain_head,
     set_pipeline_prefill,
     set_pipeline_queue_sends,
 )
@@ -192,7 +194,8 @@ def pipeline_parallel_prefill(
     This function is designed to match mlx_lm's stream_generate exactly in terms of
     side effects (given the same prefill step size)
     """
-    prefill_step_size = prefill_step_size // min(4, group.size())
+    world_size = group.size()
+    prefill_step_size = prefill_step_size // min(4, world_size)
 
     quantize_cache_fn: Callable[..., None] = functools.partial(
         maybe_quantize_kv_cache,
@@ -203,14 +206,18 @@ def pipeline_parallel_prefill(
 
     _prompt_cache: KVCacheType = prompt_cache
     rank = group.rank()
-    world_size = group.size()
 
-    # Build list of real prompt chunk sizes
+    # Build list of real prompt chunk sizes.
+    # For pipeline parallel to overlap stages, we need at least world_size real chunks;
+    # otherwise a single-chunk prompt serializes across ranks (each rank's recv blocks).
     total = len(prompt)
-    real_chunk_sizes: list[int] = []
     remaining = total - 1
+    chunk_size = min(
+        prefill_step_size, max(1, (remaining + world_size - 1) // world_size)
+    )
+    real_chunk_sizes: list[int] = []
     while remaining:
-        n = min(prefill_step_size, remaining)
+        n = min(chunk_size, remaining)
         real_chunk_sizes.append(n)
         remaining -= n
     n_real = len(real_chunk_sizes)
@@ -236,8 +243,7 @@ def pipeline_parallel_prefill(
                 if distributed_prompt_progress_callback is not None:
                     distributed_prompt_progress_callback()
 
-            for i in range(n_real):
-                chunk_size = real_chunk_sizes[i]
+            for chunk_size in real_chunk_sizes:
                 model(
                     prompt[processed : processed + chunk_size][None],
                     cache=_prompt_cache,
@@ -249,7 +255,7 @@ def pipeline_parallel_prefill(
                     distributed_prompt_progress_callback()
 
                 flush_prefill_sends()
-
+                mx.eval([c.state for c in _prompt_cache])  # type: ignore
                 prompt_progress_callback(processed, total)
 
             for _ in range(n_trailing):
@@ -269,6 +275,7 @@ def pipeline_parallel_prefill(
     assert _prompt_cache is not None
     with mx.stream(generation_stream):
         mx.eval([c.state for c in _prompt_cache])  # type: ignore
+    reset_chain_head()
 
     # Final callback matching generate_step
     prompt_progress_callback(total, total)
@@ -302,6 +309,8 @@ def prefill(
         return 0.0, 0, []
 
     logger.debug(f"Prefilling {num_tokens} tokens...")
+
+    reset_chain_head()
     start_time = time.perf_counter()
     has_ssm = has_non_kv_caches(cache)
     snapshots: list[CacheSnapshot] = []
@@ -334,7 +343,10 @@ def prefill(
     prefill_step_size = 4096
 
     try:
-        if is_pipeline and num_tokens >= prefill_step_size:
+        if is_pipeline:
+            logger.info(
+                f"prefill path: pipeline_parallel_prefill ({num_tokens} tokens)"
+            )
             set_pipeline_queue_sends(model, queue_sends=True)
             assert group is not None, "Pipeline prefill requires a distributed group"
             pipeline_parallel_prefill(
@@ -349,6 +361,10 @@ def prefill(
                 group=group,
             )
         else:
+            logger.info(
+                f"prefill path: stream_generate ({num_tokens} tokens, is_pipeline={is_pipeline})"
+            )
+            t_stream = time.perf_counter()
             # Use max_tokens=1 because max_tokens=0 does not work.
             # We just throw away the generated token - we only care about filling the cache
             for _ in stream_generate(
@@ -364,6 +380,9 @@ def prefill(
                 prompt_progress_callback=combined_progress_callback,
             ):
                 break  # Stop after first iteration - cache is now filled
+            logger.info(
+                f"stream_generate prefill took {(time.perf_counter() - t_stream) * 1000:.1f}ms"
+            )
     except PrefillCancelled:
         set_pipeline_queue_sends(model, queue_sends=False)
         set_pipeline_prefill(model, is_prefill=False)
@@ -411,7 +430,7 @@ def warmup_inference(
     warmup_task_params = TextGenerationTaskParams(
         model=model_id,
         input=[InputMessage(role="user", content=content)],
-        max_output_tokens=50,
+        max_output_tokens=max(1, int(os.getenv("EXO_WARMUP_TOKENS", "1"))),
         temperature=0.0,
     )
 
@@ -543,6 +562,7 @@ def mlx_generate(
 ) -> Generator[GenerationResponse]:
     # Ensure that generation stats only contains peak memory for this generation
     mx.reset_peak_memory()
+    reset_chain_head()
     # TODO: Randomise task seed and set in taskparams, instead of hard coding as 42.
     seed = task.seed or 42
     mx.random.seed(seed)
@@ -716,6 +736,7 @@ def mlx_generate(
     usage: Usage | None = None
     logger.info("Starting decode")
     mx_barrier(group)
+    reset_chain_head()
 
     for completion_tokens, out in enumerate(
         stream_generate(
@@ -732,6 +753,10 @@ def mlx_generate(
         ),
         start=1,
     ):
+        if completion_tokens == 1:
+            logger.info(
+                f"First decode token took {time.perf_counter() - generation_start_time:.2f}s"
+            )
         generated_text_parts.append(out.text)
         accumulated_text += out.text
 
